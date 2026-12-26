@@ -7,6 +7,7 @@ import type {
   ScrollHistoryOptions,
   SendTextOperationResult,
 } from '@privchat/sdk';
+import { useConnectionState } from './use-connection-state.js';
 import { usePrivchatClient } from './use-privchat-client.js';
 import {
   projectMessageRecord,
@@ -81,12 +82,16 @@ export function useConversation(
   // otherwise React re-renders every commit. The cache returns a fresh
   // array per call, so we cache + invalidate it ourselves.
 
+  const connection = useConnectionState();
+  const selfUid = adapter.sessionSnapshot().user_id;
+  // The same channel can be opened by a new account or client instance.
+  const cacheKey = useMemo(() => ({ adapter, selfUid, channelId, channelType }),
+    [adapter, selfUid, channelId, channelType]);
   const cacheRef = useRef<{
-    key: string;
+    key: typeof cacheKey;
     value: ReadonlyArray<MessageRecord>;
   } | null>(null);
 
-  const cacheKey = `${channelId}:${channelType}`;
 
   const subscribe = useCallback(
     (onChange: () => void) =>
@@ -117,7 +122,7 @@ export function useConversation(
   // Unrelated channel changes (other rooms' last_message bumps, etc.) get
   // filtered out by the channelId equality check.
 
-  const peerCursorRef = useRef<{ key: string; value: string | undefined } | null>(null);
+  const peerCursorRef = useRef<{ key: typeof cacheKey; value: string | undefined } | null>(null);
 
   const channelSubscribe = useCallback(
     (onChange: () => void) =>
@@ -184,24 +189,26 @@ export function useConversation(
   // surface it onto the VM. Only retries / failures we care about —
   // 'sent' rows are deleted from the outbox so they naturally fall
   // out of the map.
-  const [outboxStatusByLocalId, setOutboxStatusByLocalId] = useState<
-    Map<string, OutboxStatus>
-  >(() => new Map());
+  const [outbox, setOutbox] = useState<{
+    key: typeof cacheKey;
+    statuses: Map<string, OutboxStatus>;
+  }>();
+  const outboxStatusByLocalId = outbox?.key === cacheKey ? outbox.statuses : undefined;
   useEffect(() => {
+    let active = true;
     const off = adapter.observeOutbox((entries: OutboxEntry[]) => {
       const next = new Map<string, OutboxStatus>();
       for (const e of entries) {
         if (e.channel_id !== channelId) continue;
         next.set(e.local_message_id, e.status);
       }
-      setOutboxStatusByLocalId(next);
+      if (active) setOutbox({ key: cacheKey, statuses: next });
     });
-    return off;
-  }, [adapter, channelId]);
+    return () => { active = false; off(); };
+  }, [adapter, channelId, cacheKey]);
 
   // ---- Project records → VMs (memoized on records identity) ----
 
-  const selfUid = adapter.sessionSnapshot().user_id;
 
   const messages = useMemo(
     () =>
@@ -228,9 +235,14 @@ export function useConversation(
   // We track the last-marked watermark in a ref so we don't even hit
   // the network when nothing changed (common case: re-render due to a
   // sibling state change with no new pts).
-  const lastMarkedRef = useRef<{ key: string; pts: bigint } | null>(null);
+  const lastMarkedRef = useRef<{ key: typeof cacheKey; pts: bigint } | null>(null);
 
   useEffect(() => {
+    if (connection !== 'authenticated') {
+      // A lost ACK must not suppress the monotonic read on the next session.
+      lastMarkedRef.current = null;
+      return;
+    }
     if (!autoMarkRead) return;
     if (selfUid === undefined) return;
     if (records.length === 0) return;
@@ -246,7 +258,8 @@ export function useConversation(
 
     const last = lastMarkedRef.current;
     if (last !== null && last.key === cacheKey && last.pts >= highest) return;
-    lastMarkedRef.current = { key: cacheKey, pts: highest };
+    const marker = { key: cacheKey, pts: highest };
+    lastMarkedRef.current = marker;
 
     void adapter
       .markRead(channelId, channelType, highest.toString())
@@ -267,9 +280,9 @@ export function useConversation(
           `[privchat/react] markRead failed channel=${channelId} pts=${highest}`,
           e,
         );
-        lastMarkedRef.current = null;
+        if (lastMarkedRef.current === marker) lastMarkedRef.current = null;
       });
-  }, [adapter, records, selfUid, channelId, channelType, cacheKey, autoMarkRead]);
+  }, [adapter, records, selfUid, channelId, channelType, cacheKey, autoMarkRead, connection]);
 
   // ---- loadOlder ----
 

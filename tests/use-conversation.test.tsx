@@ -813,3 +813,40 @@ describe('useConversation under PrivchatProvider', () => {
     consoleErr.mockRestore();
   });
 });
+
+describe('read recovery and account boundaries', () => {
+  it('replays the exact peer PTS after reauthentication without new messages', async () => {
+    const a = new MockAdapter();
+    let notify = () => {};
+    a.observeEvents = cb => {
+      notify = () => cb({ event: { type: 'connection_state_changed' } } as SequencedSdkEvent);
+      return () => {};
+    };
+    a.push('100', 1, { from_uid: 'peer', server_message_id: '1', pts: '9007199254740993' });
+    renderHook(() => useConversation('100', 1), { wrapper: wrapper(a) });
+    expect(a.markReadCalls).toHaveLength(1);
+    act(() => { a.state = 'reconnecting'; notify(); });
+    act(() => { a.state = 'connected'; notify(); });
+    expect(a.markReadCalls).toHaveLength(1);
+    act(() => { a.state = 'authenticated'; notify(); });
+    await waitFor(() => expect(a.markReadCalls.map(row => row.read_pts))
+      .toEqual(['9007199254740993', '9007199254740993']));
+  });
+
+  it('does not reuse the previous adapter’s cached rows or read watermark', () => {
+    const a = new MockAdapter();
+    const b = new MockAdapter();
+    b.selfUid = '200';
+    a.push('100', 1, { from_uid: 'peer', server_message_id: '1', pts: '9', content: 'previous' });
+    b.push('100', 1, { from_uid: 'peer', server_message_id: '2', pts: '3', content: 'current' });
+    function Room() {
+      const { messages } = useConversation('100', 1);
+      return <div>{messages.map(m => m.server_message_id).join(',')}</div>;
+    }
+    const { rerender } = render(<PrivchatProvider adapter={a}><Room /></PrivchatProvider>);
+    rerender(<PrivchatProvider adapter={b}><Room /></PrivchatProvider>);
+    expect(screen.queryByText('1')).toBeNull();
+    expect(screen.getByText('2')).toBeTruthy();
+    expect(b.markReadCalls.map(row => row.read_pts)).toEqual(['3']);
+  });
+});
