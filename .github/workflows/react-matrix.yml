@@ -12,11 +12,50 @@ jobs:
         react: ['18.3.1', '19.0.0']
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: privchat-react
+      - uses: actions/checkout@v4
+        with:
+          repository: privchat/privchat-sdk-typescript
+          ref: fd2f44c4586e6a1d05d1e1320e14d50b8ae0f9d7
+          path: privchat-sdk-typescript
+      - name: Checkout protocol schemas (sibling)
+        uses: actions/checkout@v4
+        with:
+          repository: privchat/privchat-protocol
+          ref: 5d33d9411395d994fa4bf82f0888d08c88794ba4
+          path: privchat-protocol
+      - uses: actions/checkout@v4
+        with:
+          repository: zoujiaqing/msgtrans-typescript
+          ref: ab8f3f30f8f4adb1c2480e42d703d09dac71f423
+          path: msgtrans-typescript
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - run: npm install
+      - uses: actions/checkout@v4
+        with:
+          repository: google/flatbuffers
+          ref: v25.12.19-2026-02-06-03fffb2
+          path: flatbuffers
+      - name: Build pinned FlatBuffers compiler
+        run: |
+          cmake -S "$GITHUB_WORKSPACE/flatbuffers" -B "$RUNNER_TEMP/flatc-build" -DFLATBUFFERS_BUILD_TESTS=OFF
+          cmake --build "$RUNNER_TEMP/flatc-build" --target flatc --parallel 2
+          echo "$RUNNER_TEMP/flatc-build" >> "$GITHUB_PATH"
+      - name: Build sibling transport
+        working-directory: msgtrans-typescript
+        run: npm ci --ignore-scripts && npm run build
+      - name: Install deps
+        working-directory: privchat-sdk-typescript
+        run: npm ci --ignore-scripts
+      - name: Verify metadata with the actual SDK dependency
+        working-directory: privchat-sdk-typescript
+        run: npm run build && npm test -- tests/auth-roundtrip.test.ts
+      - working-directory: privchat-react
+        run: npm ci --ignore-scripts
       - name: Pin React ${{ matrix.react }}
-        run: npm install --no-save react@${{ matrix.react }} react-dom@${{ matrix.react }}
-      - run: npm run typecheck
-      - run: npm test
+        working-directory: privchat-react
+        run: npm install --ignore-scripts --no-save react@${{ matrix.react }} react-dom@${{ matrix.react }}
+      - working-directory: privchat-react
+        run: npm run typecheck && npm test && npm run build
